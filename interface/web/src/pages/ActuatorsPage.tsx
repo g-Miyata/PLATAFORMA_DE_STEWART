@@ -1,5 +1,5 @@
-import { ArrowDown, ArrowUp, Download, Eraser, Hand, Pause, Play, Send, Square, ZoomOut } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Download, Eraser, Hand, LineChart, Pause, Play, RotateCcw, Send, Square, ZoomOut } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { LiveChart, type LiveChartHandle, type SeriesDef } from '@/components/charts/LiveChart';
 import { PageHeader, WithViewer } from '@/components/PageLayout';
@@ -9,14 +9,16 @@ import { Card } from '@/components/ui/card';
 import { NumberField } from '@/components/ui/field';
 import { Alert } from '@/components/ui/status';
 import { SerialConsole } from '@/features/actuators/SerialConsole';
+import { TelemetryCard } from '@/features/actuators/TelemetryCard';
+import { setpointsOf, TelemetryHistory, usePersistedFlag } from '@/features/actuators/telemetryData';
+import type { Waterfall3DHandle } from '@/features/actuators/Waterfall3D';
 import { useAutoDisable, useCanCommand } from '@/features/control/useControlGate';
-import { useThrottledTelemetry } from '@/features/control/useThrottled';
 import { useGeometry } from '@/features/platform3d/geometry';
 import { api } from '@/lib/api';
 import { uiLimits } from '@/lib/limits';
 import { cn } from '@/lib/cn';
 import { downloadText, timestampName, toCsv } from '@/lib/csv';
-import { fmt, PISTON_COLORS, PISTONS } from '@/lib/pistons';
+import { PISTON_COLORS, PISTONS } from '@/lib/pistons';
 import { useTelemetry } from '@/stores/telemetry';
 
 const SERIES: SeriesDef[] = [
@@ -24,13 +26,22 @@ const SERIES: SeriesDef[] = [
   { label: 'SP (P1)', color: '#94a3b8', dashed: true },
 ];
 const MAX_ROWS = 30_000; // ~15 min a 30 Hz
+const WINDOW_S = 30;
+/** pontos que o gráfico 2D guarda (o mesmo padrão do LiveChart) */
+const CHART_POINTS = 1200;
+
+const Waterfall3D = lazy(() => import('@/features/actuators/Waterfall3D').then((m) => ({ default: m.Waterfall3D })));
 
 function TelemetryChart() {
+  const geometry = useGeometry();
   const chart = useRef<LiveChartHandle>(null);
+  const waterfall = useRef<Waterfall3DHandle>(null);
   const rows = useRef<number[][]>([]);
+  const [history] = useState(() => new TelemetryHistory());
   const t0 = useRef<number | null>(null);
   const [running, setRunning] = useState(true);
   const [visible, setVisible] = useState<boolean[]>(() => Array(6).fill(true));
+  const [simple, setSimple] = usePersistedFlag('stewart-atuadores-grafico-simples', false);
 
   useEffect(() => {
     if (!running) return;
@@ -40,10 +51,14 @@ function TelemetryChart() {
       t0.current ??= m.ts;
       const t = m.ts - t0.current;
       chart.current?.push(t, [...m.Y, m.sp_mm]);
+      history.push(t, m.Y, setpointsOf(m));
       rows.current.push([t, m.sp_mm, ...m.Y, ...m.PWM]);
       if (rows.current.length > MAX_ROWS) rows.current.splice(0, rows.current.length - MAX_ROWS);
     });
-  }, [running]);
+  }, [running, history]);
+
+  // ao trocar para o 2D, o gráfico nasce com o que já foi coletado e respeita os pistões ocultos
+  const seedChart = () => rows.current.slice(-CHART_POINTS).map((r) => [r[0], [...r.slice(2, 8), r[1]]] as const);
 
   function exportCsv() {
     if (!rows.current.length) {
@@ -57,22 +72,34 @@ function TelemetryChart() {
   return (
     <Card
       title="Posição dos atuadores"
-      description="Curso medido de cada pistão (mm). A linha tracejada é o setpoint do pistão 1, único enviado na telemetria. Arraste para navegar e use Ctrl + roda do mouse para zoom."
+      description={
+        simple
+          ? 'Curso medido de cada pistão (mm). A linha tracejada é o setpoint do pistão 1. Arraste para navegar e use Ctrl + roda do mouse para zoom.'
+          : `Últimos ${WINDOW_S} s de cada pistão, uma faixa atrás da outra (P1 na frente). Linha cheia: curso medido; tracejada: setpoint. Arraste para girar.`
+      }
       actions={
         <>
           <Button size="sm" variant={running ? 'secondary' : 'primary'} onClick={() => setRunning((r) => !r)}>
             {running ? <Pause aria-hidden /> : <Play aria-hidden />}
             {running ? 'Pausar' : 'Retomar'}
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => chart.current?.resetZoom()}>
-            <ZoomOut aria-hidden />
-            Zoom original
-          </Button>
+          {simple ? (
+            <Button size="sm" variant="ghost" onClick={() => chart.current?.resetZoom()}>
+              <ZoomOut aria-hidden />
+              Zoom original
+            </Button>
+          ) : (
+            <Button size="sm" variant="ghost" onClick={() => waterfall.current?.resetView()}>
+              <RotateCcw aria-hidden />
+              Vista inicial
+            </Button>
+          )}
           <Button
             size="sm"
             variant="ghost"
             onClick={() => {
               chart.current?.clear();
+              history.clear();
               rows.current = [];
               t0.current = null;
             }}
@@ -84,15 +111,35 @@ function TelemetryChart() {
             <Download aria-hidden />
             CSV
           </Button>
+          <Button size="sm" variant={simple ? 'primary' : 'ghost'} aria-pressed={simple} onClick={() => setSimple(!simple)}>
+            <LineChart aria-hidden />
+            Visão simplificada
+          </Button>
         </>
       }
     >
-      <LiveChart
-        ref={chart}
-        series={SERIES}
-        yLabel="Curso (mm)"
-        ariaLabel="Gráfico do curso dos seis pistões ao longo do tempo. Os valores atuais estão na tabela de telemetria."
-      />
+      {simple ? (
+        <LiveChart
+          ref={chart}
+          series={SERIES.map((sd, i) => (i < 6 ? { ...sd, hidden: !visible[i] } : sd))}
+          seed={seedChart}
+          windowS={WINDOW_S}
+          maxPoints={CHART_POINTS}
+          yLabel="Curso (mm)"
+          ariaLabel="Gráfico do curso dos seis pistões ao longo do tempo. Os valores atuais estão na tabela de telemetria."
+        />
+      ) : (
+        <Suspense fallback={<div className="h-96" />}>
+          <Waterfall3D
+            ref={waterfall}
+            history={history}
+            visible={visible}
+            range={geometry.stroke_max - geometry.stroke_min}
+            windowS={WINDOW_S}
+            ariaLabel="Gráfico 3D do curso dos seis pistões nos últimos 30 segundos. Os valores atuais estão na tabela de telemetria."
+          />
+        </Suspense>
+      )}
       <div className="mt-3">
         <PistonToggles
           visible={visible}
@@ -101,52 +148,6 @@ function TelemetryChart() {
             chart.current?.setHidden(i, !v);
           }}
         />
-      </div>
-    </Card>
-  );
-}
-
-function TelemetryTable() {
-  const geometry = useGeometry();
-  const m = useThrottledTelemetry((s) => s.telemetry, 200);
-  return (
-    <Card title="Telemetria" description={m ? `Setpoint P1: ${fmt(m.sp_mm, 1, 'mm')}` : 'Sem dados: conecte a serial ou o simulador.'}>
-      <div className="overflow-x-auto">
-        <table className="w-full min-w-[26rem] text-sm tabular-nums">
-          <caption className="sr-only">Curso e PWM de cada pistão</caption>
-          <thead>
-            <tr className="text-left text-xs text-muted">
-              <th scope="col" className="py-1 font-medium">Pistão</th>
-              <th scope="col" className="py-1 font-medium">Curso</th>
-              <th scope="col" className="w-2/5 py-1 font-medium">
-                <span className="sr-only">Proporção do curso</span>
-              </th>
-              <th scope="col" className="py-1 font-medium">PWM</th>
-            </tr>
-          </thead>
-          <tbody>
-            {PISTONS.map((p, i) => {
-              const y = m?.Y[i];
-              const pct = y === undefined ? 0 : Math.max(0, Math.min(100, (y / (geometry.stroke_max - geometry.stroke_min)) * 100));
-              return (
-                <tr key={p} className="border-t border-border">
-                  <th scope="row" className="py-1.5 text-left font-medium">
-                    <span className="inline-flex items-center gap-2">
-                      <span aria-hidden className="size-2.5 rounded-full" style={{ background: PISTON_COLORS[i] }} />P{p}
-                    </span>
-                  </th>
-                  <td className="py-1.5">{fmt(y, 1, 'mm')}</td>
-                  <td className="py-1.5 pr-3">
-                    <div aria-hidden className="h-2 overflow-hidden rounded-full bg-surface-3">
-                      <div className="h-full rounded-full" style={{ width: `${pct}%`, background: PISTON_COLORS[i] }} />
-                    </div>
-                  </td>
-                  <td className="py-1.5">{m ? m.PWM[i] : '—'}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
       </div>
     </Card>
   );
@@ -288,7 +289,7 @@ export default function ActuatorsPage() {
         {!canCommand && <Alert tone="info">Conecte o simulador ou a porta serial no topo da página para ver a telemetria e enviar comandos.</Alert>}
         <TelemetryChart />
         <div className="grid items-start gap-5 lg:grid-cols-2">
-          <TelemetryTable />
+          <TelemetryCard />
           <SetpointsCard />
         </div>
         <div className="grid items-start gap-5 lg:grid-cols-2">

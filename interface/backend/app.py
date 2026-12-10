@@ -37,6 +37,7 @@ from pydantic import BaseModel, Field
 import sim_fit
 from simulated_device import PARAMS_FILE as SIM_PARAMS_FILE, SIM_PORT_NAME, SimulatedSerial, load_params
 from twin import TwinShadow
+from commanded import apply_setpoint_command, setpoints_payload, unknown_setpoints
 from lan import LanGuard, install as install_lan, lan_enabled
 from limits import LIMIT_RANGES, JointLimits, LimitChecker, balanced_home_z, compute_envelope, load_limits, reason_text, save_limits
 from calibration import CalibrationRunner
@@ -580,6 +581,8 @@ class SerialManager:
         self._last_pose_guess = np.array([0, 0, platform.h0, 0, 0, 0], dtype=float)
         # gêmeo digital: simulador sombra, só enquanto a calibração roda
         self.twin: Optional[TwinShadow] = None
+        # setpoints que o backend enviou a cada pistão (a telemetria só traz o do P1)
+        self.sp_cmd = unknown_setpoints()
 
     def set_event_loop(self, loop):
         """Configura o event loop do FastAPI"""
@@ -596,6 +599,7 @@ class SerialManager:
                 self.ser = serial.Serial(port, baud, timeout=0.2)
             self._last_pose_guess = np.array([0, 0, platform.h0, 0, 0, 0], dtype=float)
             self.twin = None
+            self.sp_cmd = unknown_setpoints()
             self.stop_evt.clear()
             self.reader_thread = threading.Thread(target=self._reader_loop, daemon=True)
             self.reader_thread.start()
@@ -762,6 +766,7 @@ class SerialManager:
             if not self.ser or not self.ser.is_open:
                 raise RuntimeError("Serial não aberta")
             self.ser.write(s.encode("utf-8", errors="replace") + ending)
+            apply_setpoint_command(s, self.sp_cmd)
         twin = self.twin
         if twin:
             twin.on_tx(s)
@@ -914,6 +919,8 @@ class SerialManager:
                 "type": msg_type,
                 "ts": now,
                 "sp_mm": sp,
+                # setpoint de cada pistão: P1 do firmware, os outros do último comando enviado (None = desconhecido)
+                "sp6": setpoints_payload(self.sp_cmd, sp),
                 "Y": Y,
                 "PWM": PWM,
                 "mpu": mpu_data,        # Dados de orientação (ou None)

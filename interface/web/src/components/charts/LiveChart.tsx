@@ -40,6 +40,8 @@ interface LiveChartProps {
   /** descrição para leitores de tela (o gráfico em si é decorativo; os números estão em tabela) */
   ariaLabel: string;
   className?: string;
+  /** pontos já coletados, lidos uma vez ao criar o gráfico: [t, valores por série] */
+  seed?: () => Iterable<readonly [number, readonly number[]]>;
 }
 
 function cssVar(name: string) {
@@ -48,7 +50,7 @@ function cssVar(name: string) {
 
 /** Gráfico de linhas em tempo real: atualizado de forma imperativa (sem re-render do React). */
 export const LiveChart = forwardRef<LiveChartHandle, LiveChartProps>(function LiveChart(
-  { series, windowS = 30, maxPoints = 1200, yLabel, xLabel = 'Tempo (s)', ariaLabel, className },
+  { series, windowS = 30, maxPoints = 1200, yLabel, xLabel = 'Tempo (s)', ariaLabel, className, seed },
   ref,
 ) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -70,6 +72,15 @@ export const LiveChart = forwardRef<LiveChartHandle, LiveChartProps>(function Li
       hidden: s.hidden,
       spanGaps: true,
     }));
+    let lastT: number | null = null;
+    for (const [t, values] of seed?.() ?? []) {
+      datasets.forEach((ds, i) => {
+        const v = values[i];
+        if (v !== undefined && !Number.isNaN(v)) ds.data.push({ x: t, y: v });
+      });
+      lastT = t;
+    }
+    for (const ds of datasets) if (ds.data.length > maxPoints) ds.data.splice(0, ds.data.length - maxPoints);
     chart.current = new Chart<'line', { x: number; y: number }[]>(canvas.current, {
       type: 'line',
       data: { datasets },
@@ -81,7 +92,12 @@ export const LiveChart = forwardRef<LiveChartHandle, LiveChartProps>(function Li
         normalized: true,
         interaction: { mode: 'nearest', intersect: false, axis: 'x' },
         scales: {
-          x: { type: 'linear', title: { display: true, text: xLabel }, ticks: { maxTicksLimit: 8 } },
+          x: {
+            type: 'linear',
+            title: { display: true, text: xLabel },
+            ticks: { maxTicksLimit: 8 },
+            ...(lastT !== null ? { min: Math.max(0, lastT - windowS), max: Math.max(windowS, lastT) } : {}),
+          },
           y: { type: 'linear', title: { display: true, text: yLabel } },
         },
         plugins: {

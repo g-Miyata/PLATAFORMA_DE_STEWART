@@ -150,6 +150,11 @@ export interface TelemetryMessage {
   type: 'telemetry' | 'telemetry_mpu' | 'telemetry_bno085';
   ts: number;
   sp_mm: number;
+  /**
+   * setpoint de cada pistão (mm): o do P1 vem do firmware; os outros, do último comando
+   * que o backend enviou (null = ainda não comandado nesta conexão)
+   */
+  sp6?: (number | null)[];
   /** curso medido de cada pistão (mm, 0..180) */
   Y: number[];
   PWM: number[];
