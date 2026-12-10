@@ -1,1 +1,0 @@
-import{o as e,r as t}from"./jsx-runtime-r-w-4HD_.js";import{k as n}from"./PremiumBase-mxFwGnwO.js";var r=e(t(),1);function i({stores:e}){let t=n(e=>e.invalidate);return(0,r.useEffect)(()=>{let n=e.map(e=>e.subscribe(()=>t()));return()=>n.forEach(e=>e())},[t,e]),null}export{i as t};
