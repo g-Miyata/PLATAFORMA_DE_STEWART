@@ -425,6 +425,8 @@ export interface FgStatus {
   pid?: number;
   uptime?: number;
   error?: FgError | null;
+  /** Com o FlightGear pronto: de onde vem /fg/stream (janela capturada pelo backend ou o MJPEG do FlightGear). */
+  image?: 'window' | 'fg';
 }
 
 export type WsMessage = TelemetryMessage | RawMessage | MotionTickMessage | CueingTickMessage;

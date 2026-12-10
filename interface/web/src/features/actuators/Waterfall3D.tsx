@@ -3,9 +3,9 @@ import { useFrame, useThree } from '@react-three/fiber';
 import { forwardRef, memo, useEffect, useImperativeHandle, useMemo, useRef, type ComponentRef, type RefObject } from 'react';
 import * as THREE from 'three';
 import { Canvas } from '@/components/Canvas3D';
-import { Invalidator } from '@/features/platform3d/Invalidator';
+import { Invalidator, onlyWhen } from '@/features/platform3d/Invalidator';
 import { PISTON_COLORS, PISTONS } from '@/lib/pistons';
-import { useTelemetry } from '@/stores/telemetry';
+import { liveDataChanged, useTelemetry } from '@/stores/telemetry';
 import { useUi } from '@/stores/ui';
 import type { TelemetryHistory } from './telemetryData';
 
@@ -18,7 +18,7 @@ const HEIGHT = 2.2;
 const TICK_S = 5;
 const LABEL_CLS = 'pointer-events-none select-none whitespace-nowrap text-[11px] leading-none text-muted tabular-nums';
 
-const STORES = [useTelemetry];
+const STORES = [onlyWhen(useTelemetry, liveDataChanged)];
 const laneZ = (i: number) => (2.5 - i) * LANE; // P1 na frente
 const xAt = (k: number) => -LEN_T / 2 + (LEN_T * k) / (N - 1);
 const BACK_Z = laneZ(5) - LANE * 0.7;

@@ -110,7 +110,8 @@ function CaptureVideo({ stream }: { stream: MediaStream }) {
 
 /**
  * FlightGear dentro da página: o backend abre o simulador sem física com o ERJ145 do
- * IFSP, manda a posição do voo que está tocando e a imagem volta pelo MJPEG (/fg/stream).
+ * IFSP, manda a posição do voo que está tocando e a imagem volta pelo MJPEG (/fg/stream): a janela
+ * capturada pelo backend no Windows, ou o MJPEG do próprio FlightGear.
  */
 export function FlightGearPanel({ profile, className }: { profile: CueingProfile; className?: string }) {
   const qc = useQueryClient();
@@ -256,6 +257,8 @@ export function FlightGearPanel({ profile, className }: { profile: CueingProfile
                 Voltar para a imagem do servidor
               </Button>
             </>
+          ) : status.data?.image === 'window' ? (
+            <StatusPill tone="success">Imagem direto da janela do FlightGear · ~30 fps</StatusPill>
           ) : (
             captureSupported() && (
               <>
@@ -289,7 +292,7 @@ export function FlightGearPanel({ profile, className }: { profile: CueingProfile
         <Checklist onRecheck={recheck} />
       </div>
       <p className="mt-3 text-xs text-muted">
-        A janela do FlightGear abre junto; deixe aberta (pode ficar atrás desta). Minimizada, a imagem para. Passo a passo e erros comuns em FLIGHTGEAR-SETUP.md.
+        A janela do FlightGear abre junto; deixe aberta (pode ficar atrás desta, mesmo com um monitor só). Se for minimizada, ela volta sozinha para trás das outras. Passo a passo e erros comuns em FLIGHTGEAR-SETUP.md.
       </p>
     </Card>
   );

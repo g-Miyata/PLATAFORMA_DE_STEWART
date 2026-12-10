@@ -30,7 +30,8 @@ REM Sem parenteses nos textos: dentro de um bloco if ( ... ) eles fecham o bloco
 if defined STEWART_LAN goto lan
 
 echo Iniciando FastAPI em http://localhost:8001/docs
-"%PYTHON_EXE%" -m uvicorn app:app --reload --host 127.0.0.1 --port 8001
+REM imagens ao vivo /fg/stream nunca terminam: sem o limite, o --reload espera para sempre
+"%PYTHON_EXE%" -m uvicorn app:app --reload --timeout-graceful-shutdown 3 --host 127.0.0.1 --port 8001
 goto fim
 
 :lan

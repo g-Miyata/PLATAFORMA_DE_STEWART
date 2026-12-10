@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import json
+from collections import deque
 from datetime import datetime
 import asyncio
 
@@ -42,7 +43,9 @@ from lan import LanGuard, install as install_lan, lan_enabled
 from limits import LIMIT_RANGES, JointLimits, LimitChecker, balanced_home_z, compute_envelope, load_limits, reason_text, save_limits
 from calibration import CalibrationRunner
 from cueing import CueingEngine, create_router as create_cueing_router
+import fg_window
 from flightgear import FlightGearManager, VISUAL_PORT, create_router as create_fg_router
+from notify import Notifier, create_router as create_notify_router
 
 # -------------------- Config API --------------------
 API_TITLE = "Stewart Platform API + Serial + WS"
@@ -93,7 +96,10 @@ async def lifespan(_app: FastAPI):
     """Entrega o event loop ao SerialManager (a thread serial publica no WS por ele)."""
     serial_mgr.set_event_loop(asyncio.get_running_loop())
     print("✅ FastAPI startup: event loop configurado")
+    notifier.start()
     yield
+    fg_window.shutdown_all()
+    notifier.stop()
     await lan_guard.stop_server()
     serial_mgr.close()
 
@@ -249,6 +255,11 @@ class TrajectoryRequest(BaseModel):
     loop: bool = False
     speed: float = Field(1.0, ge=0.25, le=2.0)
     name: str = Field("trajetória", max_length=80)
+    # só valida e mede (duração, velocidade de pico), sem mover
+    dry_run: bool = False
+    # parte da pose medida agora (sem passar pelo HOME): o backend acrescenta uma
+    # aproximação suave da pose atual até a 1ª amostra, dentro da velocidade dos atuadores
+    from_current: bool = False
 
 class JoystickPoseRequest(BaseModel):
     """Modelo para controle por joystick (gamepad)"""
@@ -533,35 +544,103 @@ def format_spmm6x(course_mm) -> str:
     return "spmm6x=" + ",".join(f"{float(c):.3f}" for c in course_mm)
 
 # -------------------- WS Manager --------------------
+# Mensagens de estado: só a mais recente importa. Um cliente atrasado pula direto
+# para o estado atual em vez de receber o atraso acumulado.
+WS_STATE_TYPES = frozenset({"telemetry", "telemetry_mpu", "telemetry_bno085", "motion_tick", "cueing_tick"})
+WS_QUEUE_MAX = 200        # demais mensagens (linhas do console) por cliente; descarta as mais velhas
+WS_SEND_TIMEOUT_S = 10.0  # cliente que não aceita uma mensagem nesse tempo é desconectado
+
+
+SPMM6X_ECHO = "OK spmm6x aplicado"
+
+
+class _WsClient:
+    __slots__ = ("ws", "queue", "latest", "wake", "task", "dropped")
+
+    def __init__(self, ws: WebSocket):
+        self.ws = ws
+        self.queue: deque = deque()
+        self.latest: Dict[str, str] = {}
+        self.wake = asyncio.Event()
+        self.task: Optional[asyncio.Task] = None
+        self.dropped = 0
+
+
 class WSManager:
+    """Difusão do /ws/telemetry sem um cliente lento travar os outros.
+
+    Cada cliente tem a própria fila e a própria tarefa de envio. Antes, um envio
+    por vez para todos, sob um lock: um celular que saía do Wi-Fi (ou uma aba
+    ocupada demais para ler) parava a telemetria de todo mundo em ~10 s, as
+    mensagens se acumulavam na memória e, ao destravar, chegavam milhares de uma vez.
+    """
+
     def __init__(self):
-        self.active: List[WebSocket] = []
-        self.lock = asyncio.Lock()
+        self.clients: Dict[WebSocket, _WsClient] = {}
+
+    @property
+    def active(self) -> List[WebSocket]:
+        return list(self.clients)
 
     async def connect(self, ws: WebSocket):
         await ws.accept()
-        async with self.lock:
-            self.active.append(ws)
+        c = _WsClient(ws)
+        self.clients[ws] = c
+        c.task = asyncio.create_task(self._sender(c))
 
     async def disconnect(self, ws: WebSocket):
-        async with self.lock:
-            if ws in self.active:
-                self.active.remove(ws)
+        c = self.clients.pop(ws, None)
+        if c and c.task and c.task is not asyncio.current_task():
+            c.task.cancel()
+
+    # ---- publicação (só na thread do event loop) ----
+    def _enqueue(self, kind: str, text: str):
+        for c in self.clients.values():
+            if kind in WS_STATE_TYPES:
+                c.latest[kind] = text
+            else:
+                if len(c.queue) >= WS_QUEUE_MAX:
+                    c.queue.popleft()
+                    c.dropped += 1
+                c.queue.append(text)
+            c.wake.set()
+
+    def publish(self, obj: dict):
+        self._enqueue(str(obj.get("type", "")), json.dumps(obj, separators=(",", ":")))
+
+    def publish_threadsafe(self, obj: dict, loop):
+        """De outra thread (serial, rotinas, cueing): serializa aqui e entrega ao loop."""
+        if loop is None or loop.is_closed():
+            return
+        text = json.dumps(obj, separators=(",", ":"))
+        try:
+            loop.call_soon_threadsafe(self._enqueue, str(obj.get("type", "")), text)
+        except RuntimeError:
+            pass  # loop fechando junto com o servidor
 
     async def broadcast_json(self, obj: dict):
-        # print(f"📤 Broadcast para {len(self.active)} clientes: {obj.get('type', 'unknown')}")
-        rm = []
-        async with self.lock:
-            for ws in self.active:
-                try:
-                    await ws.send_json(obj)
-                    # print(f"   ✅ Enviado para cliente")
-                except Exception as e:
-                    print(f"   ❌ Erro ao enviar: {e}")
-                    rm.append(ws)
-            for ws in rm:
-                if ws in self.active:
-                    self.active.remove(ws)
+        self.publish(obj)
+
+    async def _sender(self, c: _WsClient):
+        try:
+            while True:
+                await c.wake.wait()
+                c.wake.clear()
+                while c.queue or c.latest:
+                    if c.queue:
+                        text = c.queue.popleft()
+                    else:
+                        _, text = c.latest.popitem()
+                    await asyncio.wait_for(c.ws.send_text(text), WS_SEND_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"   ❌ WebSocket desconectado ao enviar: {type(e).__name__}")
+            self.clients.pop(c.ws, None)
+            try:
+                await c.ws.close()
+            except Exception:
+                pass
 
 ws_mgr = WSManager()
 
@@ -579,6 +658,14 @@ class SerialManager:
         self.loop = None  # Será configurado quando o servidor iniciar
         # memória para LSQ partir de último chute
         self._last_pose_guess = np.array([0, 0, platform.h0, 0, 0, 0], dtype=float)
+        # última pose estimada da telemetria: sobrevive às linhas que não são telemetria
+        # ("OK ...", ecos), que substituem self.latest inteiro
+        self.last_pose: Optional[dict] = None
+        self.last_pose_ts = 0.0
+        # última medida × setpoint de cada pistão (para conferir se a plataforma chegou)
+        self.last_track: Optional[dict] = None
+        self.sp_cmd_ts = 0.0
+        self._last_echo_ts = 0.0
         # gêmeo digital: simulador sombra, só enquanto a calibração roda
         self.twin: Optional[TwinShadow] = None
         # setpoints que o backend enviou a cada pistão (a telemetria só traz o do P1)
@@ -598,6 +685,8 @@ class SerialManager:
             else:
                 self.ser = serial.Serial(port, baud, timeout=0.2)
             self._last_pose_guess = np.array([0, 0, platform.h0, 0, 0, 0], dtype=float)
+            self.last_pose, self.last_pose_ts = None, 0.0
+            self.last_track, self.sp_cmd_ts = None, 0.0
             self.twin = None
             self.sp_cmd = unknown_setpoints()
             self.stop_evt.clear()
@@ -766,7 +855,8 @@ class SerialManager:
             if not self.ser or not self.ser.is_open:
                 raise RuntimeError("Serial não aberta")
             self.ser.write(s.encode("utf-8", errors="replace") + ending)
-            apply_setpoint_command(s, self.sp_cmd)
+            if apply_setpoint_command(s, self.sp_cmd):
+                self.sp_cmd_ts = time.time()
         twin = self.twin
         if twin:
             twin.on_tx(s)
@@ -778,7 +868,9 @@ class SerialManager:
             try:
                 if not self.ser:
                     break
-                data = self.ser.read(1024)
+                # read(n) do pyserial espera n bytes OU o timeout: com read(1024) a telemetria
+                # real (~4 KB/s) chegava em rajadas a cada 0,2 s. Lê o que já chegou (ou espera 1).
+                data = self.ser.read(self.ser.in_waiting or 1)
             except Exception as e:
                 # Cabo desconectado/porta sumiu: fecha para /serial/status refletir
                 print(f"❌ Erro ao ler serial: {e}")
@@ -827,12 +919,12 @@ class SerialManager:
         if len(parts) < 14:
             # Não é telemetria (respostas "OK ...", header, etc.): broadcast raw mínimo
             self.latest = {"raw": text, "ts": now}
-            if self.loop:
-                asyncio.run_coroutine_threadsafe(ws_mgr.broadcast_json({
-                    "type": "raw",
-                    "ts": now,
-                    "raw": text,
-                }), self.loop)
+            if text == SPMM6X_ECHO:
+                # o firmware confirma cada setpoint (60/s numa rotina): no console, 1/s basta
+                if now - self._last_echo_ts < 1.0:
+                    return
+                self._last_echo_ts = now
+            ws_mgr.publish_threadsafe({"type": "raw", "ts": now, "raw": text}, self.loop)
             return
 
         try:
@@ -907,6 +999,8 @@ class SerialManager:
                     pose_live["x"], pose_live["y"], pose_live["z"],
                     pose_live["roll"], pose_live["pitch"], pose_live["yaw"]
                 ], dtype=float)
+                self.latest["pose"] = pose_live
+                self.last_pose, self.last_pose_ts = pose_live, now
 
             # Determinar tipo de mensagem baseado no formato
             msg_type = "telemetry"
@@ -915,12 +1009,14 @@ class SerialManager:
             elif has_mpu:
                 msg_type = "telemetry_mpu"
 
+            sp6 = setpoints_payload(self.sp_cmd, sp)
+            self.last_track = {"ts": now, "Y": list(Y), "sp": sp6}
             payload = {
                 "type": msg_type,
                 "ts": now,
                 "sp_mm": sp,
                 # setpoint de cada pistão: P1 do firmware, os outros do último comando enviado (None = desconhecido)
-                "sp6": setpoints_payload(self.sp_cmd, sp),
+                "sp6": sp6,
                 "Y": Y,
                 "PWM": PWM,
                 "mpu": mpu_data,        # Dados de orientação (ou None)
@@ -934,18 +1030,11 @@ class SerialManager:
             }
             
             
-            if self.loop:
-                asyncio.run_coroutine_threadsafe(ws_mgr.broadcast_json(payload), self.loop)
+            ws_mgr.publish_threadsafe(payload, self.loop)
 
         except Exception as e:
             print(f"   ❌ Erro ao parsear telemetria: {e}")
-            if self.loop:
-                asyncio.run_coroutine_threadsafe(ws_mgr.broadcast_json({
-                    "type": "raw",
-                    "ts": now,
-                    "raw": text,
-                    "parse_error": True
-                }), self.loop)
+            ws_mgr.publish_threadsafe({"type": "raw", "ts": now, "raw": text, "parse_error": True}, self.loop)
 
 serial_mgr = SerialManager()
 
@@ -1161,29 +1250,44 @@ class MotionRunner:
                 ),
                 "platform_points_cmd": P_cmd.tolist(),
             }
-            asyncio.run_coroutine_threadsafe(ws_mgr.broadcast_json(payload), self.serial_mgr.loop)
+            ws_mgr.publish_threadsafe(payload, self.serial_mgr.loop)
         except Exception:
             import traceback
             traceback.print_exc()
         return True
 
+    def _finish(self, outcome: str):
+        """Fim da thread: marca como parada e diz como terminou (done/stopped/aborted/failed/error)."""
+        if self.abort_evt.is_set():
+            outcome = "aborted"
+        elif self.stop_evt.is_set() and outcome == "done":
+            outcome = "stopped"
+        with self.lock:
+            self.status_dict["running"] = False
+            self.status_dict["outcome"] = outcome
+            self.status_dict["ended_at"] = time.time()
+
     def _run_trajectory(self, req: TrajectoryRequest, track: np.ndarray):
         """HOME → aproximação suave até a 1ª amostra → reprodução a 60 Hz (interpolação linear)."""
         keys = ("x", "y", "z", "roll", "pitch", "yaw")
+        outcome = "done"
         try:
             dt = 1.0 / 60.0
-            self._go_home_smooth(duration=1.2)
+            # from_current: a trilha já começa na pose medida (aproximação incluída)
+            approach_s = 0.0 if req.from_current else 1.5
+            if not req.from_current:
+                self._go_home_smooth(duration=1.2)
             if self.stop_evt.is_set():
                 return
 
             home = self._home_pose()
             first = {k: float(track[0, i + 1]) for i, k in enumerate(keys)}
-            approach_s = 1.5
             t = 0.0
             while t < approach_s and not self.stop_evt.is_set():
                 a = (1.0 - cos(tau * 0.5 * t / approach_s)) / 2.0
                 pose = {k: home[k] + (first[k] - home[k]) * a for k in keys}
                 if not self._send_pose(pose, 0.0, "trajectory"):
+                    outcome = "failed"
                     return
                 t += dt
                 time.sleep(dt)
@@ -1199,17 +1303,19 @@ class MotionRunner:
                     t -= duration
                 pose = {k: float(np.interp(t, times, track[:, i + 1])) for i, k in enumerate(keys)}
                 if not self._send_pose(pose, t, "trajectory"):
+                    outcome = "failed"
                     break
                 t += dt * req.speed
                 time.sleep(dt)
         except Exception as e:
             print(f"❌ Erro na trajetória: {e}")
+            outcome = "error"
         finally:
-            with self.lock:
-                self.status_dict["running"] = False
+            self._finish(outcome)
 
     def _run_routine(self, req: MotionRequest):
         """Thread principal que executa a rotina"""
+        outcome = "done"
         try:
             routine_name = req.routine
             duration = req.duration_s
@@ -1256,6 +1362,7 @@ class MotionRunner:
                 
                 pose["z"] = pose.get("z", self.platform.h0)
                 if not self._send_pose(pose, t, routine_name):
+                    outcome = "failed"
                     break
 
                 # Aguardar próximo tick
@@ -1266,9 +1373,9 @@ class MotionRunner:
             
         except Exception as e:
             print(f"❌ Erro na rotina: {e}")
+            outcome = "error"
         finally:
-            with self.lock:
-                self.status_dict["running"] = False
+            self._finish(outcome)
     
     def _generate_pose(self, req: MotionRequest, t: float, hz: float, ramp: float) -> dict:
         """Gera a pose para um instante t baseado na rotina"""
@@ -1487,10 +1594,13 @@ def api_serial_status():
     try:
         is_open = serial_mgr.is_open
         port_name = serial_mgr.ser.port if is_open else None
+        ts = (serial_mgr.latest or {}).get("ts")
         return {
             "connected": is_open,
             "port": port_name,
             "simulated": serial_mgr.simulated,
+            # segundos desde a última linha do ESP32 (None se nada chegou ainda)
+            "telemetry_age_s": round(time.time() - ts, 2) if is_open and ts else None,
         }
     except Exception:
         return {
@@ -1791,31 +1901,82 @@ Exemplos de uso das rotinas de movimento:
    GET /motion/status
 """
 
+VALID_ROUTINES = ["sine_axis", "circle_xy", "helix", "heave_pitch"]
+POSE_AXES = ("x", "y", "z", "roll", "pitch", "yaw")
+# Velocidade que os atuadores reais sustentam (ensaios de degrau do TCC: ~10–16 mm/s),
+# a mesma ACTUATOR_SPEED_MM_S de web/src/features/routines/routines.ts
+ACTUATOR_SPEED_MM_S = 12.0
+
+def validate_motion_request(req: MotionRequest):
+    """Confere rotina e eixo e aplica a amplitude padrão do sine_axis. Levanta ValueError."""
+    if req.routine not in VALID_ROUTINES:
+        raise ValueError(f"Rotina inválida. Use: {', '.join(VALID_ROUTINES)}")
+    if req.routine == "sine_axis":
+        if req.axis is None:
+            raise ValueError("Campo 'axis' obrigatório para routine='sine_axis'")
+        if req.axis not in POSE_AXES:
+            raise ValueError(f"Eixo inválido. Use: {', '.join(POSE_AXES)}")
+        if req.amp is None:
+            req.amp = 5.0 if req.axis in ("x", "y", "z") else 2.0  # mm ou graus
+
+def analyze_routine(req: MotionRequest) -> dict:
+    """Amostra um período (até 10 s) da rotina em regime, como analyzeRoutine no frontend:
+    o que o clamp de alcance cortaria, se toda pose é válida e a velocidade de pico das pernas."""
+    hz = max(req.hz, 1e-3)
+    period = min(10.0, (1.0 / hz) * (1.0 / min(1.0, req.z_cycles or 1.0) if req.routine == "helix" else 1.0))
+    dt = min(0.01, period / 400)
+    raw, poses = [], []
+    clamped = set()
+    for t in np.arange(0.0, period + 1e-9, dt):
+        p = motion_runner._generate_pose(req, float(t), req.hz, 1.0)
+        c = motion_runner._clamp_pose(dict(p))
+        clamped.update(k for k in POSE_AXES if abs(c[k] - float(p[k])) > 1e-6)
+        raw.append([float(p[k]) for k in POSE_AXES])
+        poses.append([c[k] for k in POSE_AXES])
+    P = np.array(poses, dtype=float)
+    reason = None
+    bad = np.nonzero(~platform.validate_batch(P))[0]
+    if bad.size:
+        reason = reason_text(platform.check_pose(**dict(zip(POSE_AXES, map(float, P[bad[0]]))))) or "fora dos limites"
+    dL = np.abs(np.diff(platform.leg_lengths_batch(P), axis=0))
+    dL[dL >= 5.0] = 0.0  # o dente-de-serra da hélice inverte o sentido de uma vez: ignora o salto
+    peak = float(dL.max() / dt) if dL.size else 0.0
+    R = np.array(raw)
+    span = {k: [float(R[:, i].min()), float(R[:, i].max())] for i, k in enumerate(POSE_AXES)}
+    hz_max = req.hz * ACTUATOR_SPEED_MM_S / peak if peak > 0 else None
+    return {
+        "valid": reason is None and not clamped and peak <= ACTUATOR_SPEED_MM_S,
+        "reason": reason,
+        "clamped_axes": sorted(clamped),
+        "peak_speed_mm_s": round(peak, 2),
+        "speed_limit_mm_s": ACTUATOR_SPEED_MM_S,
+        "hz_max": round(hz_max, 3) if hz_max is not None else None,
+        "span": span,
+        "reach": platform.envelope()["reach"],
+        "home_z": float(motion_runner._home_z_mm),
+    }
+
+@app.post("/motion/check", tags=[TAG_MOTION])
+def motion_check(req: MotionRequest):
+    """Confere uma rotina sem mover: alcance (o que seria cortado), limites e velocidade de pico.
+
+    valid=false quando algum eixo passaria do alcance (clamped_axes), alguma pose é
+    inválida (reason) ou as pernas teriam de andar acima de speed_limit_mm_s
+    (hz_max diz até que frequência cabe com a mesma amplitude).
+    """
+    try:
+        validate_motion_request(req)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {**analyze_routine(req), "params": model_to_dict(req)}
+
 @app.post("/motion/start", tags=[TAG_MOTION])
 def motion_start(req: MotionRequest):
     """Inicia uma rotina de movimento"""
     ensure_not_calibrating()
     try:
-        # Validar routine
-        valid_routines = ["sine_axis", "circle_xy", "helix", "heave_pitch"]
-        if req.routine not in valid_routines:
-            raise ValueError(f"Rotina inválida. Use: {', '.join(valid_routines)}")
-        
-        # Validar axis para sine_axis
-        if req.routine == "sine_axis":
-            if req.axis is None:
-                raise ValueError("Campo 'axis' obrigatório para routine='sine_axis'")
-            valid_axes = ["x", "y", "z", "roll", "pitch", "yaw"]
-            if req.axis not in valid_axes:
-                raise ValueError(f"Eixo inválido. Use: {', '.join(valid_axes)}")
-            
-            # Aplicar defaults de amplitude
-            if req.amp is None:
-                if req.axis in ["x", "y", "z"]:
-                    req.amp = 5.0  # mm
-                else:
-                    req.amp = 2.0  # graus
-        
+        validate_motion_request(req)
+
         # Verificar se serial está conectada ANTES de qualquer operação
         if not (serial_mgr.ser and serial_mgr.ser.is_open):
             raise RuntimeError("Serial não conectada. Conecte primeiro.")
@@ -1839,6 +2000,30 @@ def motion_start(req: MotionRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 MAX_TRAJECTORY_S = 3600.0
+# aproximação a partir da pose atual: abaixo dos 12 mm/s, com folga
+APPROACH_SPEED_MM_S = 0.8 * ACTUATOR_SPEED_MM_S
+POSE_MAX_AGE_S = 1.0
+
+
+def measured_pose(max_age_s: float = POSE_MAX_AGE_S) -> Optional[dict]:
+    """Pose estimada da telemetria mais recente, ou None se velha ou ausente."""
+    pose, ts = serial_mgr.last_pose, serial_mgr.last_pose_ts
+    if not (serial_mgr.is_open and pose and ts) or time.time() - ts > max_age_s:
+        return None
+    return {k: float(pose[k]) for k in POSE_AXES}
+
+
+def approach_track(start: dict, end: dict, speed: float = 1.0) -> np.ndarray:
+    """Trilha (N, 7) de start a end com perfil cossenoidal (parte e chega paradas),
+    no tempo em que nenhuma perna passa de APPROACH_SPEED_MM_S (já contando o fator speed)."""
+    a = np.array([start[k] for k in POSE_AXES], dtype=float)
+    b = np.array([end[k] for k in POSE_AXES], dtype=float)
+    u = np.linspace(0.0, 1.0, 61)
+    poses = a + (b - a) * ((1.0 - np.cos(np.pi * u)) / 2.0)[:, None]
+    L = platform.leg_lengths_batch(poses)
+    peak_unit = float(np.max(np.abs(np.diff(L, axis=0)) / np.diff(u)[:, None]))  # mm/s com T = 1
+    T = max(0.5, peak_unit * speed / APPROACH_SPEED_MM_S)
+    return np.column_stack([u * T, poses])
 
 @app.post("/motion/trajectory", tags=[TAG_MOTION])
 def motion_trajectory(req: TrajectoryRequest):
@@ -1862,6 +2047,28 @@ def motion_trajectory(req: TrajectoryRequest):
     if times[-1] > MAX_TRAJECTORY_S:
         raise HTTPException(status_code=400, detail=f"Duração máxima: {MAX_TRAJECTORY_S:.0f} s.")
 
+    approach_s = 0.0
+    if req.from_current:
+        if req.loop:
+            raise HTTPException(status_code=400, detail="from_current não combina com loop.")
+        start = measured_pose()
+        if start is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Sem telemetria recente da pose atual; conecte a bancada ou parta do HOME (from_current=false).",
+            )
+        if not platform.validate_batch(np.array([[start[k] for k in POSE_AXES]]))[0]:
+            raise HTTPException(
+                status_code=409,
+                detail="A pose medida agora está fora da área segura; volte ao HOME antes.",
+            )
+        app_track = approach_track(start, dict(zip(POSE_AXES, map(float, track[0, 1:]))), req.speed)
+        approach_s = float(app_track[-1, 0])
+        rest = track.copy()
+        rest[:, 0] += approach_s
+        track = np.vstack([app_track[:-1], rest])
+        times = track[:, 0]
+
     L = platform.leg_lengths_batch(track[:, 1:])
     out = ~platform.validate_batch(track[:, 1:])
     if out.any():
@@ -1873,6 +2080,16 @@ def motion_trajectory(req: TrajectoryRequest):
         )
     # velocidade de pico das pernas (mm/s), já considerando o fator de velocidade
     peak = float(np.max(np.abs(np.diff(L, axis=0)) / np.diff(times)[:, None])) * req.speed
+    if req.dry_run:
+        return {
+            "dry_run": True,
+            "valid": True,
+            "duration_s": float(times[-1]) / req.speed,
+            "peak_speed_mm_s": peak,
+            "speed_limit_mm_s": ACTUATOR_SPEED_MM_S,
+            "samples": int(track.shape[0]),
+            "approach_s": approach_s,
+        }
 
     if not (serial_mgr.ser and serial_mgr.ser.is_open):
         raise HTTPException(status_code=409, detail="Serial não conectada. Conecte primeiro.")
@@ -1885,6 +2102,7 @@ def motion_trajectory(req: TrajectoryRequest):
         "duration_s": float(times[-1]) / req.speed,
         "peak_speed_mm_s": peak,
         "samples": int(track.shape[0]),
+        "approach_s": approach_s,
     }
 
 # -------------------- Gêmeo digital --------------------
@@ -2052,6 +2270,8 @@ def emergency_stop():
     cueing_engine.emergency_stop()
     motion_runner.stop(go_home=False)
     FLIGHT_SIMULATION_STATE["enabled"] = False
+    if not serial_mgr.simulated or notifier.include_sim:
+        notifier.notify("emergencia", "🛑 Parada de emergência acionada: atuadores congelados.")
     held = None
     if serial_mgr.is_open:
         try:
@@ -2069,7 +2289,8 @@ def emergency_stop():
 def motion_status():
     """Retorna o status da rotina de movimento"""
     try:
-        return motion_runner.status()
+        # last_result: como terminou o último movimento, conferido pela telemetria
+        return {**motion_runner.status(), "last_result": notifier.arrival.last}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -2331,12 +2552,7 @@ def _cueing_conflict() -> Optional[str]:
 
 
 def _cueing_broadcast(obj: dict):
-    loop = serial_mgr.loop
-    if loop and not loop.is_closed():
-        try:
-            asyncio.run_coroutine_threadsafe(ws_mgr.broadcast_json(obj), loop)
-        except RuntimeError:
-            pass  # loop fechando junto com o servidor
+    ws_mgr.publish_threadsafe(obj, serial_mgr.loop)
 
 
 cueing_engine = CueingEngine(
@@ -2355,6 +2571,22 @@ app.include_router(create_cueing_router(cueing_engine))
 # FlightGear como tela do voo gravado (rotas em flightgear.py)
 fg_manager = FlightGearManager(flight_start=cueing_engine.flight_start)
 app.include_router(create_fg_router(fg_manager))
+
+# Avisos no Telegram (Hermes ou bot direto; rotas em notify.py)
+def _notify_state() -> dict:
+    latest = serial_mgr.latest or {}
+    return {
+        "open": serial_mgr.is_open,
+        "simulated": serial_mgr.simulated,
+        "port": getattr(serial_mgr.ser, "port", None),
+        "telemetry_ts": latest.get("ts"),
+        "routine": motion_runner.status(),
+        "track": serial_mgr.last_track if serial_mgr.is_open else None,
+        "sp_cmd_ts": serial_mgr.sp_cmd_ts,
+    }
+
+notifier = Notifier(_notify_state)
+app.include_router(create_notify_router(notifier))
 
 # -------------------- Joystick Control --------------------
 @app.post("/joystick/pose", tags=[TAG_CONTROL])

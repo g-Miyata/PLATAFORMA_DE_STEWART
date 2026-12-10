@@ -19,6 +19,7 @@ interface/web/playwright-report/
 # Autosave do MATLAB e arquivos temporários do Office
 *.asv
 ~$*
+.env
 
 # Relatórios de calibração (gerados na bancada)
 interface/backend/calibration_reports/

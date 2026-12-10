@@ -62,10 +62,8 @@ function OrientationChart() {
 /** Orientação do avião: a plataforma copia roll e pitch do FlightGear (ao vivo ou voo gravado). */
 export default function OrientationPage() {
   const status = useCueingStatus();
-  const tick = useCueing((s) => s.tick);
   const [analysis, setAnalysis] = useState<string | null>(null);
   useReleaseOnLeave('attitude');
-  const pose = tick?.profile === 'attitude' ? tick.pose : null;
 
   return (
     <>
@@ -76,7 +74,7 @@ export default function OrientationPage() {
       <div className="grid gap-5 2xl:grid-cols-2">
         <FlightGearPanel profile="attitude" />
         <Card>
-          <PlatformViewer target={pose} targetLabel="Orientação do avião" canvasClassName="h-96 sm:h-[30rem]" expandable />
+          <PlatformViewer followCueing="attitude" targetLabel="Orientação do avião" canvasClassName="h-96 sm:h-[30rem]" expandable />
         </Card>
       </div>
       <div className="mt-5 grid gap-5 xl:grid-cols-3">

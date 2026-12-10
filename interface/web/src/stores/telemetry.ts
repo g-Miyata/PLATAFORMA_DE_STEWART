@@ -28,6 +28,12 @@ interface TelemetryState {
 }
 
 const LOG_LIMIT = 400;
+
+type TelemetryStoreState = ReturnType<typeof useTelemetry.getState>;
+
+/** Mudou algum dado ao vivo (telemetria, pose comandada, IMU)? Ignora as linhas do console. */
+export const liveDataChanged = (s: TelemetryStoreState, p: TelemetryStoreState) =>
+  s.telemetry !== p.telemetry || s.motionTick !== p.motionTick || s.imu !== p.imu;
 let logId = 0;
 
 export const useTelemetry = create<TelemetryState>((set) => ({

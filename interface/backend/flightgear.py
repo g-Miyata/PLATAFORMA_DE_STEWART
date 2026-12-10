@@ -3,8 +3,9 @@
 O backend abre o FlightGear sem física (fdm=null) com o ERJ145 na pintura do IFSP,
 e o motor de cueing (cueing.py) manda a posição do voo gravado por UDP a cada
 frame: o avião na tela e a plataforma andam juntos, com o backend como relógio.
-A imagem volta para a página pelo MJPEG do servidor HTTP do FlightGear
-(/screenshot?stream=y), repassado em /fg/stream.
+A imagem volta para a página em /fg/stream: no Windows, capturada direto da janela
+do processo (fg_window.py, ~30 fps, sem seletor e com a janela atrás de outras);
+senão, o MJPEG do servidor HTTP do FlightGear (/screenshot?stream=y, ~7 fps).
 
 Antes de abrir, check() confere cada pré-requisito e devolve o que falta com a
 correção, em vez de deixar o FlightGear falhar com uma caixa de diálogo.
@@ -12,6 +13,7 @@ correção, em vez de deixar o FlightGear falhar com uma caixa de diálogo.
 from __future__ import annotations
 
 import atexit
+import itertools
 import ctypes
 import os
 import re
@@ -29,6 +31,8 @@ import httpx
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+import fg_window
 
 AIRCRAFT = "erj145"
 AIRCRAFT_FOLDER = "Embraer-ERJ-145"
@@ -485,6 +489,33 @@ class FlightGearManager:
 
 def create_router(manager: FlightGearManager) -> APIRouter:
     router = APIRouter(prefix="/fg", tags=["flightgear"])
+    window_stream = fg_window.WindowStream() if fg_window.available() else None
+
+    def fg_hwnd() -> Optional[int]:
+        proc = manager.proc
+        if window_stream is None or proc is None or proc.poll() is not None:
+            return None
+        return fg_window.find_window(proc.pid)
+
+    def window_response() -> Optional[StreamingResponse]:
+        """MJPEG da janela do FlightGear; None se não houver janela ou quadro."""
+        hwnd = fg_hwnd()
+        if hwnd is None:
+            return None
+        frames = window_stream.frames(hwnd)
+        try:
+            first = next(frames)
+        except StopIteration:
+            return None
+
+        def body():
+            try:
+                yield from fg_window.mjpeg(itertools.chain([first], frames))
+            finally:
+                frames.close()
+
+        return StreamingResponse(body(), media_type=f"multipart/x-mixed-replace; boundary={fg_window.BOUNDARY}",
+                                 headers={"Cache-Control": "no-store"})
 
     @router.get("/check")
     def fg_check():
@@ -492,7 +523,11 @@ def create_router(manager: FlightGearManager) -> APIRouter:
 
     @router.get("/status")
     def fg_status():
-        return manager.status()
+        st = manager.status()
+        if st.get("state") == "ready":
+            # de onde vem a imagem de /fg/stream: a janela capturada ou o MJPEG do FlightGear
+            st["image"] = "window" if fg_hwnd() is not None else "fg"
+        return st
 
     @router.post("/launch")
     def fg_launch(req: StartRequest):
@@ -505,6 +540,8 @@ def create_router(manager: FlightGearManager) -> APIRouter:
 
     @router.post("/stop")
     def fg_stop():
+        if window_stream is not None:
+            window_stream.stop()
         return manager.stop()
 
     @router.get("/stream")
@@ -512,6 +549,9 @@ def create_router(manager: FlightGearManager) -> APIRouter:
         """MJPEG do FlightGear repassado na mesma origem da página."""
         if not manager.ready():
             raise HTTPException(status_code=503, detail="FlightGear não está pronto.")
+        direct = window_response()
+        if direct is not None:
+            return direct
         client = httpx.Client(timeout=httpx.Timeout(10.0, read=None))
         try:
             upstream = client.send(

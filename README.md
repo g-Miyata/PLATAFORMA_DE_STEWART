@@ -184,6 +184,7 @@ Detalhes de arquitetura, tema IFSP, acessibilidade e o fluxo para melhorar o mod
 - **Arduino IDE 2.x**, com o core _esp32 by Espressif Systems_ **2.0.x** (testado na 2.0.15). O core 3.x muda `ledcSetup`/`ledcAttachPin` e o callback do ESP-NOW, e o código não compila nele.
 - **Bibliotecas:** SparkFun BNO08x Cortex Based IMU 1.0.6 e MPU6050_light.
 - **Driver USB-serial:** CP210x ([tutorial Robocore](https://www.robocore.net/tutoriais/instalando-driver-do-nodemcu)).
+- **Sem a IDE:** com o [arduino-cli](https://github.com/arduino/arduino-cli) (`winget install --id ArduinoSA.CLI -e`), o `firmware.cmd` da raiz instala o core e as bibliotecas certas (`firmware.cmd setup`), compila (`firmware.cmd compilar principal|bno085|mpu6050`), grava (`firmware.cmd gravar principal COM5`) e abre o serial (`firmware.cmd monitor COM5`). `firmware.cmd portas` lista as portas COM.
 
 | Sketch                                                                 | Função                                                                                     |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |

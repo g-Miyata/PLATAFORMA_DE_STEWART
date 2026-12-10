@@ -136,6 +136,15 @@ class SimulatedSerial:
                 self._handle_command(line.decode("utf-8", errors="replace").strip())
         return len(data)
 
+    @property
+    def in_waiting(self) -> int:
+        """Bytes prontos para ler (como no pyserial), já avançando a simulação até agora."""
+        if not self.is_open:
+            return 0
+        with self._lock:
+            self._advance_to(self._clock())
+            return len(self._tx)
+
     def read(self, size: int = 1) -> bytes:
         """Avança a simulação até a próxima telemetria (ou até o timeout) e devolve bytes."""
         if not self.is_open:

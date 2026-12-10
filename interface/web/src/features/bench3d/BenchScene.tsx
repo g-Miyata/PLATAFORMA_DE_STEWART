@@ -7,7 +7,7 @@ import * as THREE from 'three';
 import { poseStatus, transformPoints } from '@/lib/kinematics';
 import { PISTON_COLORS } from '@/lib/pistons';
 import type { PlatformGeometry } from '@/lib/types';
-import { useTelemetry } from '@/stores/telemetry';
+import { liveDataChanged, useTelemetry } from '@/stores/telemetry';
 import { DIM } from '@/features/platform3d/geometry';
 import { GhostPlatform } from '@/features/platform3d/GhostPlatform';
 import { applyLegFrame } from '@/features/platform3d/legFrame';
@@ -16,7 +16,7 @@ import { PREMIUM_FLOOR_Z, PremiumBase } from '@/features/platform3d/premium/Prem
 import { ACT, ActuatorBody, ActuatorRod, UJoint } from '@/features/platform3d/premium/PremiumParts';
 import { cardanFrame, PlateBolts, TopCardan, type CardanFrame } from '@/features/platform3d/premium/TopJoint';
 import { StudioLights, StudioStage } from '@/features/platform3d/premium/Studio';
-import { Invalidator } from '@/features/platform3d/Invalidator';
+import { Invalidator, onlyWhen } from '@/features/platform3d/Invalidator';
 import { CameraRig, type CameraView } from '@/features/platform3d/Scene';
 import { poseState, type PoseState } from '@/features/platform3d/sceneState';
 import { applyPose, usePlateGeometry } from '@/features/platform3d/TopPlate';
@@ -185,7 +185,7 @@ function LiveGhost({ geometry }: { geometry: PlatformGeometry }) {
 }
 
 // re-renderiza (frameloop sob demanda) quando a edição ou a telemetria mudam
-const INVALIDATE_ON = [useBench, useTelemetry];
+const INVALIDATE_ON = [useBench, onlyWhen(useTelemetry, liveDataChanged)];
 
 // ---------------- cena ----------------
 interface BenchSceneProps {

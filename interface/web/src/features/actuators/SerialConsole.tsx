@@ -17,6 +17,9 @@ const DIR_CLASS: Record<LogEntry['dir'], string> = {
 };
 const DIR_LABEL: Record<LogEntry['dir'], string> = { rx: 'RX', tx: 'TX', info: '--', error: 'ERR' };
 
+// um formatador só (toLocaleTimeString cria um por chamada: 250 linhas a cada mensagem)
+const TIME_FMT = new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
 const isEcho = (e: LogEntry) => e.dir === 'rx' && /^OK spmm6x aplicado/.test(e.text);
 
 export function SerialConsole() {
@@ -79,7 +82,7 @@ export function SerialConsole() {
         ) : (
           shown.map((e) => (
             <div key={e.id} className={cn('whitespace-pre-wrap break-all', DIR_CLASS[e.dir])}>
-              <span className="text-muted">{new Date(e.ts).toLocaleTimeString('pt-BR')} </span>
+              <span className="text-muted">{TIME_FMT.format(e.ts)} </span>
               <span className="font-semibold">{DIR_LABEL[e.dir]}</span> {e.text}
             </div>
           ))

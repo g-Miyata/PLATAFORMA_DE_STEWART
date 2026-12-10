@@ -9,15 +9,12 @@ import { PlatformCard, useCueingStatus } from '@/features/cueing/PlatformCard';
 import { EventsCard, LiveHowToCard, useReleaseOnLeave } from '@/features/cueing/SharedCards';
 import { SourcePanel } from '@/features/cueing/SourcePanel';
 import { PlatformViewer } from '@/features/platform3d/PlatformViewer';
-import { useCueing } from '@/stores/cueing';
 
 /** Simulador de voo: motion cueing (washout) com o avião voando no FlightGear ao lado. */
 export default function MotionCueingPage() {
   const status = useCueingStatus();
-  const tick = useCueing((s) => s.tick);
   const [analysis, setAnalysis] = useState<string | null>(null);
   useReleaseOnLeave('washout');
-  const pose = tick?.profile === 'washout' ? tick.pose : null;
 
   return (
     <>
@@ -28,7 +25,7 @@ export default function MotionCueingPage() {
       <div className="grid gap-5 2xl:grid-cols-2">
         <FlightGearPanel profile="washout" />
         <Card>
-          <PlatformViewer target={pose} targetLabel="Simulador de voo" canvasClassName="h-96 sm:h-[30rem]" expandable />
+          <PlatformViewer followCueing="washout" targetLabel="Simulador de voo" canvasClassName="h-96 sm:h-[30rem]" expandable />
         </Card>
       </div>
       <div className="mt-5 grid gap-5 xl:grid-cols-3">

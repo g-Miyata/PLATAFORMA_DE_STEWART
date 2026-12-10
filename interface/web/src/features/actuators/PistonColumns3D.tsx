@@ -3,11 +3,11 @@ import { useFrame, useThree } from '@react-three/fiber';
 import { memo, useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { Canvas } from '@/components/Canvas3D';
-import { Invalidator } from '@/features/platform3d/Invalidator';
+import { Invalidator, onlyWhen } from '@/features/platform3d/Invalidator';
 import { PM } from '@/features/platform3d/premium/assets';
 import { ACT, ActuatorBody, ActuatorRod, UJoint } from '@/features/platform3d/premium/PremiumParts';
 import { fmt, PISTON_COLORS, PISTONS } from '@/lib/pistons';
-import { useTelemetry } from '@/stores/telemetry';
+import { liveDataChanged, useTelemetry } from '@/stores/telemetry';
 import { setpointsOf } from './telemetryData';
 
 // Cena em mm (como o modelo da bancada), Y para cima: cada atuador fica em pé com a junta
@@ -21,7 +21,7 @@ const ERR_WARN_MM = 3;
 const BASE_Y = -34;
 const LABEL_Y = -125;
 
-const STORES = [useTelemetry];
+const STORES = [onlyWhen(useTelemetry, liveDataChanged)];
 const baseMat = new THREE.MeshStandardMaterial({ color: '#4b535b', metalness: 0.3, roughness: 0.6 });
 const _color = new THREE.Color();
 

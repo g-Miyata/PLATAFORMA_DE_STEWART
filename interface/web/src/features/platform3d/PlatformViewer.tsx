@@ -5,8 +5,9 @@ import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/cn';
 import { solvePose, zeroPose, type LegStatus } from '@/lib/kinematics';
 import { fmt, PISTON_COLORS } from '@/lib/pistons';
-import type { Pose } from '@/lib/types';
+import type { CueingProfile, Pose } from '@/lib/types';
 import { useConnection } from '@/stores/connection';
+import { cueingPose, useCueing } from '@/stores/cueing';
 import { useTelemetry } from '@/stores/telemetry';
 import { useUi } from '@/stores/ui';
 import { ExpandedViewer } from './ExpandedViewer';
@@ -45,6 +46,8 @@ export interface PlatformViewerProps {
   showTable?: boolean;
   /** usa a pose comandada pelas rotinas (motion_tick) como alvo, em vez de `target` */
   followMotion?: boolean;
+  /** usa a pose do motion cueing desse perfil como alvo (lida do store, sem re-render a 30 Hz) */
+  followCueing?: CueingProfile;
   /** 'target' = só a pose calculada; 'live' = só a medida; 'auto' = medida + fantasma */
   source?: ViewerSource;
   /** mostra o botão "Expandir" (tela cheia com dados) */
@@ -65,6 +68,7 @@ export function PlatformViewer({
   canvasClassName = 'h-80 sm:h-[26rem]',
   showTable = true,
   followMotion = false,
+  followCueing,
   source = 'auto',
   expandable = false,
   reference = null,
@@ -81,8 +85,17 @@ export function PlatformViewer({
 
   // pose alvo vinda da página e geometria do backend
   useEffect(() => {
-    if (!followMotion) store.setTarget(target);
-  }, [store, target, followMotion]);
+    if (!followMotion && !followCueing) store.setTarget(target);
+  }, [store, target, followMotion, followCueing]);
+
+  // pose do cueing (30 Hz) direto para a cena, sem re-renderizar a página
+  useEffect(() => {
+    if (!followCueing) return;
+    store.setTarget(cueingPose(useCueing.getState().tick, followCueing));
+    return useCueing.subscribe((s, prev) => {
+      if (s.tick !== prev.tick) store.setTarget(cueingPose(s.tick, followCueing));
+    });
+  }, [store, followCueing]);
   useEffect(() => store.setGeometry(geometry), [store, geometry]);
 
   // telemetria ao vivo sem re-render: vai direto para o estado da cena
@@ -186,7 +199,7 @@ export function PlatformViewer({
           <Canvas
             shadows
             dpr={[1, 2]}
-            frameloop={visible ? 'always' : 'never'}
+            frameloop={visible && !expanded ? 'always' : 'never'}
             camera={{ position: CAMERA_VIEWS.iso.position, up: [0, 0, 1], fov: 35, near: 5, far: 20000 }}
             gl={{ antialias: true }}
           >
@@ -261,7 +274,7 @@ export function PlatformViewer({
           open={expanded}
           onOpenChange={setExpanded}
           geometry={geometry}
-          viewer={{ target, targetLabel, title, followMotion, source, reference }}
+          viewer={{ target, targetLabel, title, followMotion, followCueing, source, reference }}
         />
       )}
     </section>

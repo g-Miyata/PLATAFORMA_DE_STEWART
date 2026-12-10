@@ -70,7 +70,9 @@ def test_simulator_listed(client):
 def test_simulator_end_to_end(client):
     assert client.post("/serial/open", json={"port": "SIMULADOR"}).status_code == 200
     status = client.get("/serial/status").json()
+    age = status.pop("telemetry_age_s")
     assert status == {"connected": True, "port": "SIMULADOR", "simulated": True}
+    assert age is None or 0 <= age < 5
 
     with client.websocket_connect("/ws/telemetry") as ws:
         msg = ws.receive_json()
@@ -84,6 +86,76 @@ def test_simulator_end_to_end(client):
     assert r["applied"] is True
     sim = backend.serial_mgr.ser
     assert wait_for(lambda: all(abs(pz.sp - c) < 1e-3 for pz, c in zip(sim.pistons, r["setpoints_mm"])))
+
+
+def test_motion_check_flags_speed_and_reach(client):
+    ok = client.post("/motion/check", json={"routine": "sine_axis", "axis": "z", "amp": 5, "hz": 0.1}).json()
+    assert ok["valid"] is True and ok["clamped_axes"] == [] and ok["peak_speed_mm_s"] < ok["speed_limit_mm_s"]
+    fast = client.post("/motion/check", json={"routine": "sine_axis", "axis": "pitch", "amp": 5, "hz": 1.0}).json()
+    assert fast["valid"] is False and fast["peak_speed_mm_s"] > fast["speed_limit_mm_s"]
+    assert 0 < fast["hz_max"] < 1.0
+    wide = client.post("/motion/check", json={"routine": "sine_axis", "axis": "roll", "amp": 40, "hz": 0.05}).json()
+    assert wide["valid"] is False and wide["clamped_axes"] == ["roll"]
+    assert client.post("/motion/check", json={"routine": "sine_axis"}).status_code == 400
+
+
+def test_trajectory_dry_run_does_not_move(client):
+    home_z = backend.platform.h0
+    samples = [{"t": 0, "z": home_z}, {"t": 2, "z": home_z + 10, "pitch": 2}]
+    r = client.post("/motion/trajectory", json={"samples": samples, "dry_run": True})
+    assert r.status_code == 200  # sem serial aberta: dry_run só valida
+    body = r.json()
+    assert body["dry_run"] is True and body["duration_s"] == 2 and body["peak_speed_mm_s"] > 0
+    assert backend.motion_runner.is_running() is False
+
+
+def test_trajectory_from_current_needs_fresh_pose(client):
+    home_z = backend.HOME_Z_MM
+    samples = [{"t": 0, "z": home_z + 10, "pitch": 3}, {"t": 1, "z": home_z + 10, "pitch": 3}]
+    r = client.post("/motion/trajectory", json={"samples": samples, "dry_run": True, "from_current": True})
+    assert r.status_code == 409  # sem bancada: não há pose atual
+
+
+def test_trajectory_from_current_refuses_unsafe_start(client):
+    client.post("/serial/open", json={"port": "SIMULADOR"})
+    assert wait_for(lambda: backend.measured_pose() is not None)
+    # o simulador liga com os atuadores recolhidos, abaixo da área segura
+    home_z = backend.HOME_Z_MM
+    samples = [{"t": 0, "z": home_z}, {"t": 1, "z": home_z}]
+    r = client.post("/motion/trajectory", json={"samples": samples, "dry_run": True, "from_current": True})
+    assert r.status_code == 409 and "HOME" in r.json()["detail"]
+
+
+def _at_home(monkeypatch):
+    home = {"x": 0.0, "y": 0.0, "z": backend.HOME_Z_MM, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+    monkeypatch.setattr(backend, "measured_pose", lambda *a, **k: dict(home))
+
+
+def test_trajectory_from_current_adds_safe_approach(client, monkeypatch):
+    _at_home(monkeypatch)
+    home_z = backend.HOME_Z_MM
+    samples = [{"t": 0, "z": home_z + 20, "pitch": 5}, {"t": 1, "z": home_z + 20, "pitch": 5}]
+    body = client.post("/motion/trajectory", json={"samples": samples, "dry_run": True, "from_current": True}).json()
+    assert body["approach_s"] > 0.5
+    assert body["duration_s"] == pytest.approx(body["approach_s"] + 1, abs=1e-6)
+    assert body["peak_speed_mm_s"] <= backend.APPROACH_SPEED_MM_S + 0.5
+    # speed=2 dobra o ritmo: a aproximação fica mais longa para a perna seguir no limite
+    fast = client.post("/motion/trajectory", json={"samples": samples, "dry_run": True, "from_current": True, "speed": 2}).json()
+    assert fast["peak_speed_mm_s"] <= backend.APPROACH_SPEED_MM_S + 0.5
+    loop = client.post("/motion/trajectory", json={"samples": samples, "from_current": True, "loop": True})
+    assert loop.status_code == 400
+
+
+def test_trajectory_from_current_skips_home(client, monkeypatch):
+    client.post("/serial/open", json={"port": "SIMULADOR"})
+    _at_home(monkeypatch)
+    went_home = []
+    monkeypatch.setattr(backend.motion_runner, "_go_home_smooth", lambda **kw: went_home.append(kw))
+    home_z = backend.HOME_Z_MM
+    samples = [{"t": 0, "z": home_z + 5}, {"t": 0.2, "z": home_z + 5}]
+    assert client.post("/motion/trajectory", json={"samples": samples, "from_current": True}).status_code == 200
+    assert wait_for(lambda: not backend.motion_runner.is_running(), timeout=5)
+    assert went_home == []
 
 
 def test_mpu_control_returns_geometry(client):

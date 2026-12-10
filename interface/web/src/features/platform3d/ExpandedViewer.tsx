@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { EmergencyStopButton } from '@/features/safety/EmergencyStopButton';
 import type { PlatformGeometry } from '@/lib/types';
+import { useThrottledCueingPose } from '@/stores/cueing';
 import { PlatformViewer, type PlatformViewerProps } from './PlatformViewer';
 import { ViewerDetails } from './ViewerDetails';
 
@@ -16,6 +17,7 @@ interface ExpandedViewerProps {
 /** Modelo 3D em tela cheia, com painel de dados ao lado. */
 export function ExpandedViewer({ open, onOpenChange, viewer, geometry }: ExpandedViewerProps) {
   const title = viewer.title ?? 'Modelo 3D da plataforma';
+  const cueingTarget = useThrottledCueingPose(viewer.followCueing);
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
@@ -50,7 +52,7 @@ export function ExpandedViewer({ open, onOpenChange, viewer, geometry }: Expande
             <div className="min-h-0 lg:overflow-y-auto lg:pr-1">
               <ViewerDetails
                 source={viewer.source ?? 'auto'}
-                target={viewer.target ?? null}
+                target={viewer.followCueing ? cueingTarget : (viewer.target ?? null)}
                 reference={viewer.reference ?? null}
                 geometry={geometry}
               />

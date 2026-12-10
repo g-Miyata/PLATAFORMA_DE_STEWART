@@ -21,9 +21,9 @@ def main():
 
     ips = lan.local_ips()
     cert, key = lan.ensure_certificate(ips)
-    http = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=lan.HTTP_PORT, log_level="info"))
+    http = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=lan.HTTP_PORT, log_level="info", timeout_graceful_shutdown=3))
     # o segundo servidor não repete o startup do app (serial, loop de eventos)
-    https = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=lan.HTTPS_PORT, ssl_certfile=str(cert), ssl_keyfile=str(key), lifespan="off", log_level="info"))
+    https = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=lan.HTTPS_PORT, ssl_certfile=str(cert), ssl_keyfile=str(key), lifespan="off", log_level="info", timeout_graceful_shutdown=3))
 
     print("\n=== Plataforma de Stewart na rede local ===")
     print(f"No PC:      http://localhost:{lan.HTTP_PORT}/")

@@ -1,0 +1,55 @@
+# Serviço para colar no docker-compose do Hermes (painel: Dokploy, Coolify, Easypanel...).
+#
+# Um sshd mínimo que só aceita a chave do PC da bancada e só para dois encaminhamentos:
+#   -R  o PC publica o stewart-mcp em stewart-tunnel:8765 (só dentro da rede do compose)
+#   -L  o PC alcança o webhook do Hermes em hermes-agent:8644 (avisos do backend)
+# Sem shell, sem senha, sem outro destino. Só a porta 2222 fica pública.
+#
+# Ajuste:
+#   - TUNNEL_PUBKEY: conteúdo de ~/.ssh/stewart_tunnel.pub do PC (chave pública, pode ir no compose);
+#   - HERMES_HOSTPORT: nome do serviço do Hermes no compose + porta do webhook;
+#   - networks: as mesmas do serviço do Hermes, se ele declarar alguma.
+
+services:
+  stewart-tunnel:
+    image: alpine:3.20
+    restart: unless-stopped
+    environment:
+      TUNNEL_PUBKEY: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGGP0L1NO/2La/Nn6pAuAdaxhtFpz3h73zfYgWw8mGjX stewart-tunnel"
+      HERMES_HOSTPORT: "hermes-agent:8644"
+    ports:
+      - "2222:2222"
+    volumes:
+      - stewart-tunnel-hostkeys:/hostkeys
+    command:
+      - sh
+      - -euc
+      - |
+        apk add --no-cache openssh-server >/dev/null
+        [ -f /hostkeys/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N "" -f /hostkeys/ssh_host_ed25519_key
+        id tunnel >/dev/null 2>&1 || adduser -D -s /sbin/nologin tunnel
+        sed -i 's/^tunnel:!/tunnel:*/' /etc/shadow
+        mkdir -p /home/tunnel/.ssh
+        echo "restrict,port-forwarding,permitlisten=\"0.0.0.0:8765\",permitopen=\"$$HERMES_HOSTPORT\" $$TUNNEL_PUBKEY" > /home/tunnel/.ssh/authorized_keys
+        chown -R tunnel:tunnel /home/tunnel/.ssh
+        chmod 700 /home/tunnel/.ssh
+        chmod 600 /home/tunnel/.ssh/authorized_keys
+        cat > /etc/ssh/sshd_config <<EOF
+        Port 2222
+        HostKey /hostkeys/ssh_host_ed25519_key
+        AllowUsers tunnel
+        PermitRootLogin no
+        PasswordAuthentication no
+        KbdInteractiveAuthentication no
+        AllowTcpForwarding yes
+        GatewayPorts clientspecified
+        AllowAgentForwarding no
+        X11Forwarding no
+        PermitTTY no
+        ClientAliveInterval 30
+        ClientAliveCountMax 3
+        EOF
+        exec /usr/sbin/sshd -D -e
+
+volumes:
+  stewart-tunnel-hostkeys:

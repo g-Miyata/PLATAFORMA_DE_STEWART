@@ -26,6 +26,9 @@ const SERIES: SeriesDef[] = [
   { label: 'SP (P1)', color: '#94a3b8', dashed: true },
 ];
 const MAX_ROWS = 30_000; // ~15 min a 30 Hz
+// Corta o excesso em blocos (de 10 % em 10 %), não a cada mensagem: com o buffer cheio,
+// um splice no começo de um array de dezenas de milhares de linhas a 30-60 Hz pesa.
+const TRIM_SLACK = MAX_ROWS / 10;
 const WINDOW_S = 30;
 /** pontos que o gráfico 2D guarda (o mesmo padrão do LiveChart) */
 const CHART_POINTS = 1200;
@@ -53,7 +56,7 @@ function TelemetryChart() {
       chart.current?.push(t, [...m.Y, m.sp_mm]);
       history.push(t, m.Y, setpointsOf(m));
       rows.current.push([t, m.sp_mm, ...m.Y, ...m.PWM]);
-      if (rows.current.length > MAX_ROWS) rows.current.splice(0, rows.current.length - MAX_ROWS);
+      if (rows.current.length > MAX_ROWS + TRIM_SLACK) rows.current.splice(0, rows.current.length - MAX_ROWS);
     });
   }, [running, history]);
 
@@ -66,7 +69,7 @@ function TelemetryChart() {
       return;
     }
     const header = ['t_s', 'SP_mm', ...PISTONS.map((p) => `Y${p}_mm`), ...PISTONS.map((p) => `PWM${p}`)];
-    downloadText(timestampName('telemetria'), toCsv(header, rows.current.map((r) => r.map((v) => Number(v.toFixed(3))))));
+    downloadText(timestampName('telemetria'), toCsv(header, rows.current.slice(-MAX_ROWS).map((r) => r.map((v) => Number(v.toFixed(3))))));
   }
 
   return (

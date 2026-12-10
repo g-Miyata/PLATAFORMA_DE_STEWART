@@ -14,6 +14,10 @@ const SERIES: SeriesDef[] = [
   ...PISTON_COLORS.map((color, i) => ({ label: `P${i + 1} comandado`, color, dashed: true })),
 ];
 
+// Corta o excesso em blocos (de 10 % em 10 %), não a cada mensagem: com o buffer cheio,
+// um splice no começo de um array de dezenas de milhares de linhas a 30-60 Hz pesa.
+const MAX_ROWS = 60_000; // ~17 min a 60 Hz
+const TRIM_SLACK = MAX_ROWS / 10;
 
 /** Comprimento comandado × medido de cada atuador durante rotinas e trajetórias (motion_tick). */
 export function TrackingChart() {
@@ -34,7 +38,7 @@ export function TrackingChart() {
         chart.current?.push(m.t, [...real, ...m.actuators_cmd]);
         const p = m.pose_cmd;
         rows.current.push([Number(m.t.toFixed(3)), m.routine, p.x, p.y, p.z, p.roll, p.pitch, p.yaw, ...m.actuators_cmd.map((v) => Number(v.toFixed(3))), ...real.map((v) => Number(v.toFixed(3)))]);
-        if (rows.current.length > 60_000) rows.current.splice(0, rows.current.length - 60_000);
+        if (rows.current.length > MAX_ROWS + TRIM_SLACK) rows.current.splice(0, rows.current.length - MAX_ROWS);
       }),
     [],
   );
@@ -42,7 +46,7 @@ export function TrackingChart() {
   function exportCsv() {
     if (!rows.current.length) return toast.info('Ainda não há dados de rotina para exportar.');
     const header = ['t_s', 'rotina', 'x_cmd', 'y_cmd', 'z_cmd', 'roll_cmd', 'pitch_cmd', 'yaw_cmd', ...PISTONS.map((p) => `L${p}_cmd_mm`), ...PISTONS.map((p) => `L${p}_real_mm`)];
-    downloadText(timestampName('rotina'), toCsv(header, rows.current));
+    downloadText(timestampName('rotina'), toCsv(header, rows.current.slice(-MAX_ROWS)));
   }
 
   return (
