@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Interface de controle da Plataforma de Stewart do IFSP - Campus São José dos Campos" />
+    <link rel="icon" type="image/svg+xml" href="/brand/ifsp-simbolo.svg" />
+    <title>Plataforma de Stewart · IFSP</title>
+    <script>
+      // Aplica o tema salvo antes da primeira pintura (evita piscar claro/escuro)
+      (function () {
+        var theme = null;
+        try { theme = localStorage.getItem('stewart-theme'); } catch (e) {}
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        document.documentElement.dataset.theme = theme;
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-DcmRDjnZ.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/jsx-runtime-r-w-4HD_.js">
+    <link rel="modulepreload" crossorigin href="/assets/react-DWLbPYwX.js">
+    <link rel="modulepreload" crossorigin href="/assets/cn-BuYa9y6l.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-CIZGFgQx.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-DOOEioPx.js">
+    <link rel="modulepreload" crossorigin href="/assets/dist-DpqkPfbq.js">
+    <link rel="stylesheet" crossorigin href="/assets/index-kEhepphj.css">
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>
